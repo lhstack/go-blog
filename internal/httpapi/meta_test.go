@@ -47,6 +47,31 @@ func TestInjectMetaLeavesIndexUntouchedWithoutMarkers(t *testing.T) {
 	}
 }
 
+// TestInjectMetaLeavesSingleDescription 锁住一个真实踩过的坑：
+// index.html 若在标记之外再写一个静态 description，注入后会同时存在两个同名标签，
+// 爬虫只取第一个，注入的文章描述就被忽略。构建产物里必须只有一个。
+func TestInjectMetaLeavesSingleDescription(t *testing.T) {
+	index := `<!doctype html><html><head>
+<!-- meta:start -->
+<title>博客</title>
+<meta name="description" content="默认描述" />
+<!-- meta:end -->
+</head></html>`
+
+	block := pageMeta{Title: "文章标题", Description: "文章描述"}.headBlock()
+	out := string(injectMeta([]byte(index), block))
+
+	if n := strings.Count(out, `name="description"`); n != 1 {
+		t.Fatalf("description 应只有一个，实际 %d 个: %s", n, out)
+	}
+	if !strings.Contains(out, `content="文章描述"`) {
+		t.Errorf("应注入文章描述: %s", out)
+	}
+	if strings.Contains(out, "默认描述") {
+		t.Errorf("默认描述应被替换: %s", out)
+	}
+}
+
 func TestHeadBlockEscapesValues(t *testing.T) {
 	block := pageMeta{
 		Title:       `He said "hi" & <bye>`,

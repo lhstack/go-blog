@@ -14,6 +14,21 @@ interface PageMetaContextValue {
   setOverride: (override: Override | null) => void
 }
 
+/**
+ * mergeMeta 把页面声明叠加到路径默认值上。
+ * 空字符串视为“未声明”：文章没有摘要时不应把站点描述清空，否则分享卡片会丢掉描述。
+ */
+function mergeMeta(base: PageMeta, own: PageMeta): PageMeta {
+  const merged = { ...base, ...own }
+  if (!own.description) {
+    merged.description = base.description
+  }
+  if (!own.image) {
+    merged.image = base.image
+  }
+  return merged
+}
+
 const PageMetaContext = createContext<PageMetaContextValue>({
   override: null,
   setOverride: () => undefined,
@@ -34,7 +49,7 @@ export function PageMetaProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const own = override && override.path === pathname ? override.meta : null
     const fallback = defaultMetaFor(pathname, site)
-    applyPageMeta(own ? { ...fallback, ...own } : fallback)
+    applyPageMeta(own ? mergeMeta(fallback, own) : fallback)
   }, [pathname, site, override])
 
   const value = useMemo(() => ({ override, setOverride }), [override])
