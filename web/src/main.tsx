@@ -8,10 +8,10 @@ import { AudioProvider } from './context/AudioContext'
 import { AuthProvider } from './context/AuthContext'
 import { SiteProvider } from './context/SiteContext'
 import { ThemeProvider, useTheme } from './context/ThemeContext'
-import { SiteTitle } from './components/SiteTitle'
 import { InkBackground } from './components/InkBackground'
 import { ClickInk } from './components/ClickInk'
 import { MouseComet } from './components/MouseComet'
+import { PageMetaProvider } from './lib/usePageMeta'
 import { buildAntdTheme } from './theme/antd'
 import './index.css'
 
@@ -29,8 +29,9 @@ function ThemedApp() {
         <BrowserRouter>
           <SiteProvider>
             <AuthProvider>
-              <SiteTitle />
-              <AppRoutes />
+              <PageMetaProvider>
+                <AppRoutes />
+              </PageMetaProvider>
             </AuthProvider>
           </SiteProvider>
         </BrowserRouter>

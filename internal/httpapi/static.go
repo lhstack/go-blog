@@ -62,11 +62,14 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 
 // writeIndex 直接输出入口 HTML。这里不使用 http.FileServer，
 // 因为它会把 /index.html 重定向到 /，从而造成 SPA 回退循环。
+// 输出前按当前路径注入标题与分享卡片，让不执行 JS 的爬虫也能拿到正确信息。
 func (s *Server) writeIndex(w http.ResponseWriter, r *http.Request) {
 	content := s.index.load()
 	if content == nil {
 		// 前端尚未构建时给出可操作的说明页，而不是一个空白 500。
 		content = []byte(webassets.MissingPage)
+	} else {
+		content = injectMeta(content, s.pageMetaFor(r).headBlock())
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// SPA 入口不可缓存，否则发版后客户端会继续加载旧的资源路径。

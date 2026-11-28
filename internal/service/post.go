@@ -106,6 +106,16 @@ func (s *PostService) AdminGet(ctx context.Context, id int64) (*model.Post, erro
 	return post, err
 }
 
+// LookupPublished 返回已发布文章但不累加阅读量。
+// 供页面头部信息等只读场景使用：生成分享卡片不应改变文章统计。
+func (s *PostService) LookupPublished(ctx context.Context, slug string) (*model.Post, error) {
+	post, err := s.posts.GetPublishedBySlug(ctx, slug)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, ErrNotFound
+	}
+	return post, err
+}
+
 // PublicDetail 返回已发布文章详情，并累加阅读量、附带相邻文章。
 func (s *PostService) PublicDetail(ctx context.Context, slug string) (*model.PostDetail, error) {
 	post, err := s.posts.GetPublishedBySlug(ctx, slug)

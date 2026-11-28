@@ -51,7 +51,7 @@ data/                 运行时数据：goblog.db、jwt.secret、uploads/（不�
 - 后端构建：`make build`（等价 `go build ./cmd/server`，输出 `bin/goblog`）。
 - 后端测试：`go test ./...`。测试使用 `t.TempDir()` 中的真实 SQLite 文件，不触碰 `data/`。
 - 前端开发：`make dev` 或 `cd web && npm run dev`（5173，代理 `/api`、`/uploads`、`/rss.xml` 到 `:8080`）。
-- 前端构建：`make web`，产物输出到 `internal/webassets/dist`（该目录下只有 `.gitkeep` 入库）。
+- 前端构建：`make web`，产物输出到 `internal/webassets/dist`（该目录下只有 `.gitkeep` 入库）。占位文件的来源是 `web/public/.gitkeep`：Vite 的 `emptyOutDir` 会清空产物目录，`public/` 会在构建时把它复制回去，保证新克隆的仓库在没有产物时也能通过 `//go:embed all:dist` 编译。新增构建步骤时必须保留这一行为。
 - 全量构建：`make all`，随后 `./bin/goblog` 单进程提供站点。
 - 提交前至少执行：`go vet ./...`、`go test ./...`、`cd web && npm run typecheck`（等价 `make test`）。
 - 修改前端后必须重新 `npm run build`，否则 Go 二进制里仍是旧的嵌入资源。
@@ -65,8 +65,11 @@ data/                 运行时数据：goblog.db、jwt.secret、uploads/（不�
 - 组件分层：通用组件在 `web/src/components`，页面在 `web/src/pages`，后台页面在 `web/src/pages/admin`。
 - 页面级数据请求统一用 `web/src/lib/useAsync`（内置 AbortController），不要裸用 `useEffect + fetch`。
 - 路由按需懒加载：首页同步加载，其余页面与整个后台使用 `lazy`；新增页面时保持这一约定。
+- 页面头部只经由 `web/src/lib/usePageMeta`（`PageMetaProvider`）写入：页面组件用 `usePageMeta` 声明标题 / 摘要，其余路由按路径推导默认值。禁止在组件里直接改 `document.title` 或手写 `head` 里的 meta。
+- 入口 HTML 的头部由后端 `internal/httpapi/meta.go` 按路由注入，前端 `web/index.html` 必须保留 `<!-- meta:start -->` 与 `<!-- meta:end -->` 标记；两端的推导规则要保持一致。
 - 样式集中在 `web/src/index.css`，优先使用 antd 组件与 theme token，不引入 CSS 框架。
 - 响应式：≤960px 切换为单列布局并启用抽屉导航（`.site-nav-toggle`）。
+- 全局快捷键在 `web/src/lib/shortcuts.ts` 统一注册，必须在输入类元素内失效（`isTypingTarget`）；模态层要锁背景滚动并把 Tab 焦点限制在层内。
 
 ## 错误处理约定
 
@@ -83,7 +86,10 @@ data/                 运行时数据：goblog.db、jwt.secret、uploads/（不�
 
 ## 版本控制信息
 
-- 当前目录不是 git 仓库，无提交历史。用户身份与个人编码习惯：未确认，不得根据猜测补充。
+- 仓库已初始化，默认分支 `main`，远端 `origin` 指向 `https://github.com/lhstack/go-blog.git`。
+- 提交身份（仓库 local config，未改动全局）：`lhstack <lhstack@foxmail.com>`，已由用户确认。
+- 首次提交 `7ec7964`（110 文件），此后各轮改动按主题分别提交。
+- 用户个人编码习惯：仍未归纳，不得根据单个提交或少量代码片段猜测。
 
 ## 当前无法确认的事项
 

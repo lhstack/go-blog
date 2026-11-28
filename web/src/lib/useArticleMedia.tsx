@@ -63,10 +63,28 @@ export function useArticleMedia(html: string) {
     const images = root.querySelectorAll('img')
     const imageCleanups: (() => void)[] = []
     for (const image of images) {
+      // 长文里的图片很多，先不下载：进入视口附近再取，加载完淡入避免闪白。
+      image.loading = 'lazy'
+      image.decoding = 'async'
+      if (image.complete) {
+        image.dataset.loaded = 'true'
+      }
+      const onLoad = () => {
+        image.dataset.loaded = 'true'
+      }
+      const onError = () => {
+        image.dataset.loaded = 'error'
+      }
       const onClick = () => setLightbox({ src: image.src, alt: image.alt })
+      image.addEventListener('load', onLoad)
+      image.addEventListener('error', onError)
       image.addEventListener('click', onClick)
       image.classList.add('markdown-body__zoomable')
-      imageCleanups.push(() => image.removeEventListener('click', onClick))
+      imageCleanups.push(() => {
+        image.removeEventListener('load', onLoad)
+        image.removeEventListener('error', onError)
+        image.removeEventListener('click', onClick)
+      })
     }
 
     return () => {

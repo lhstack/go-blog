@@ -658,3 +658,107 @@ func TestChangePassword(t *testing.T) {
 	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusOK)
 }
+
+// TestIndexHeadInjectedPerRoute 验证服务端按路由重写入口 HTML 的头部：
+// 爬虫不执行 JS，标题、描述与 canonical 必须在 HTML 里就正确。
+func TestIndexHeadInjectedPerRoute(t *testing.T) {
+	app := newTestApp(t)
+
+	post := createPost(t, app, model.PostInput{
+		Title:   "分享卡片测试",
+		Summary: "一段用于分享卡片的摘要。",
+		Content: "正文",
+		Status:  model.PostPublished,
+		Cover:   "/uploads/card.png",
+	})
+
+	cases := []struct {
+		name    string
+		path    string
+		want    []string
+		notWant []string
+	}{
+		{
+			name: "首页带站点标题与描述",
+			path: "/",
+			want: []string{"<title>", "og:type", "canonical", "twitter:card"},
+		},
+		{
+			name: "文章页带文章标题与绝对封面",
+			path: "/posts/" + post.Slug,
+			want: []string{"分享卡片测试", "一段用于分享卡片的摘要。", `property="og:type" content="article"`, "/uploads/card.png"},
+		},
+		{
+			name:    "不存在的文章标记为不收录",
+			path:    "/posts/not-exist",
+			want:    []string{"noindex, nofollow"},
+			notWant: []string{`content="article"`},
+		},
+		{
+			name:    "后台页面标记为不收录",
+			path:    "/admin/posts",
+			want:    []string{"noindex, nofollow", "管理后台"},
+			notWant: []string{"canonical"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := app.request(t, http.MethodGet, tc.path, nil)
+			defer resp.Body.Close()
+			expectStatus(t, resp, http.StatusOK)
+
+			body := readBody(t, resp)
+			for _, want := range tc.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("页面头部缺少 %q", want)
+				}
+			}
+			for _, absent := range tc.notWant {
+				if strings.Contains(body, absent) {
+					t.Errorf("页面头部不应包含 %q", absent)
+				}
+			}
+			if strings.Contains(body, "meta:start") {
+				t.Error("不该把注入标记泄露给客户端")
+			}
+		})
+	}
+}
+
+// TestIndexHeadDoesNotCountViews 验证生成分享卡片不会累加阅读量。
+func TestIndexHeadDoesNotCountViews(t *testing.T) {
+	app := newTestApp(t)
+
+	post := createPost(t, app, model.PostInput{
+		Title:   "阅读量测试",
+		Content: "正文",
+		Status:  model.PostPublished,
+	})
+
+	// 连续两次请求入口 HTML，只读查询不应改动统计。
+	for i := 0; i < 2; i++ {
+		resp := app.request(t, http.MethodGet, "/posts/"+post.Slug, nil)
+		resp.Body.Close()
+	}
+
+	resp := app.request(t, http.MethodGet, "/api/posts/"+post.Slug, nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+
+	var detail model.PostDetail
+	decode(t, resp, &detail)
+	if detail.Post.Views != 1 {
+		t.Errorf("只有一次详情接口请求，阅读量应为 1，实际 %d", detail.Post.Views)
+	}
+}
+
+// readBody 读取响应体文本，供 HTML 断言使用。
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读取响应体: %v", err)
+	}
+	return string(body)
+}
