@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -25,6 +26,20 @@ import (
 type testApp struct {
 	server *httptest.Server
 	token  string
+	// hasAssets 表示内嵌的前端产物存在（仓库里只提交占位文件，新克隆默认没有）。
+	// 依赖真实 index.html 的用例据此跳过，而不是伪装通过。
+	hasAssets bool
+}
+
+const markerStart = "<!-- meta:start -->"
+
+// hasBuiltIndex 判断内嵌产物里是否有真正的前端构建结果。
+func hasBuiltIndex() bool {
+	data, err := fs.ReadFile(webassets.FS(), "index.html")
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(data, []byte(markerStart))
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -60,7 +75,7 @@ func newTestApp(t *testing.T) *testApp {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	app := &testApp{server: server}
+	app := &testApp{server: server, hasAssets: hasBuiltIndex()}
 	app.token = app.login(t, "admin", "admin123")
 	return app
 }
@@ -663,6 +678,9 @@ func TestChangePassword(t *testing.T) {
 // 爬虫不执行 JS，标题、描述与 canonical 必须在 HTML 里就正确。
 func TestIndexHeadInjectedPerRoute(t *testing.T) {
 	app := newTestApp(t)
+	if !app.hasAssets {
+		t.Skip("未构建前端产物，跳过依赖真实 index.html 的路由级头部验证")
+	}
 
 	post := createPost(t, app, model.PostInput{
 		Title:   "分享卡片测试",
@@ -729,6 +747,9 @@ func TestIndexHeadInjectedPerRoute(t *testing.T) {
 // TestIndexHeadDoesNotCountViews 验证生成分享卡片不会累加阅读量。
 func TestIndexHeadDoesNotCountViews(t *testing.T) {
 	app := newTestApp(t)
+	if !app.hasAssets {
+		t.Skip("未构建前端产物，跳过依赖真实 index.html 的阅读量验证")
+	}
 
 	post := createPost(t, app, model.PostInput{
 		Title:   "阅读量测试",
