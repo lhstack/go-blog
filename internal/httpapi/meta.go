@@ -29,6 +29,17 @@ type pageMeta struct {
 	Image       string
 	Type        string
 	NoIndex     bool
+	// Missing 表示该地址在服务端已确认不存在（失效的文章链接、未知路径）。
+	// 这类请求除不收录外还要返回 404 状态码；页面内容仍由前端渲染提示。
+	// 与 NoIndex 区分开：后台是真实存在的页面，只是不该被收录，仍应返回 200。
+	Missing bool
+}
+
+// missing 判断该地址是否已确认不存在，应返回 404 状态码。
+// 与 noindex 区分开：后台是真实存在的页面，只是不该被收录，仍应返回 200；
+// 失效的文章链接与未知路径才是真的不存在。
+func (m pageMeta) missing() bool {
+	return m.Missing
 }
 
 // headBlock 渲染为可直接插入 index.html 的标签块。
@@ -152,12 +163,13 @@ func (s *Server) pageMetaFor(r *http.Request) pageMeta {
 		slug := strings.TrimPrefix(clean, "posts/")
 		post, err := s.posts.LookupPublished(r.Context(), slug)
 		if errors.Is(err, service.ErrNotFound) {
-			// 文章不存在时前端会渲染 404 内容，头部给出明确的不收录提示。
+			// 文章不存在时前端会渲染 404 内容，头部给出明确的不收录提示，并返回 404 状态码。
 			return pageMeta{
 				Title:       "文章不存在 · " + siteName,
 				Description: description,
 				Canonical:   base + "/posts/" + slug,
 				NoIndex:     true,
+				Missing:     true,
 			}
 		}
 		if err != nil {
@@ -188,10 +200,13 @@ func (s *Server) pageMetaFor(r *http.Request) pageMeta {
 		}
 	}
 
+	// 前台只有上面这几个路由（与 web/src/App.tsx 一致）。其余地址一律视为不存在：
+	// 不标成不存在的话，任意乱写的地址都会返回 200 + 站点标题 + 指向自己的 canonical，
+	// 搜索引擎会收录成批软 404，与真实页面抢索引。
 	return pageMeta{
-		Title:       siteName,
-		Description: description,
-		Canonical:   base + "/" + clean,
+		Title:   "页面不存在 · " + siteName,
+		NoIndex: true,
+		Missing: true,
 	}
 }
 

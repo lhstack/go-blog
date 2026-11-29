@@ -67,6 +67,8 @@ data/                 运行时数据：goblog.db、jwt.secret、uploads/（不�
 - 路由按需懒加载：首页同步加载，其余页面与整个后台使用 `lazy`；新增页面时保持这一约定。
 - 页面头部只经由 `web/src/lib/usePageMeta`（`PageMetaProvider`）写入：页面组件用 `usePageMeta` 声明标题 / 摘要，其余路由按路径推导默认值。禁止在组件里直接改 `document.title` 或手写 `head` 里的 meta。
 - 入口 HTML 的头部由后端 `internal/httpapi/meta.go` 按路由注入，前端 `web/index.html` 必须保留 `<!-- meta:start -->` 与 `<!-- meta:end -->` 标记；两端的推导规则要保持一致。
+- SPA 回退的状态码由后端集中判定（`internal/httpapi/static.go`）：`pageMeta.Missing` 为真（失效文章、未知前台路径）返回 404，后台等真实页面返回 200 且只 `noindex`；“不收录”与“不存在”是两个独立字段，不得混用。带静态资源扩展名却找不到文件的请求直接 404，不得回退成 `index.html`。新增前台路由时必须同步 `meta.go` 的路由判断，否则该页面会被当成 404。
+- 站点级输出：`robots.txt`（屏蔽 `/admin` 与 `/api/` 并指向 sitemap）、`sitemap.xml`（必须覆盖全部已发布文章，用 `publicPostsAll` 翻页取全量，不得写死页大小）、`rss.xml`（只取最近 30 篇是有意保留的“最近内容”语义）；`web/public/` 下的静态文件在构建时复制进产物（如 `favicon.svg`）。
 - 样式集中在 `web/src/index.css`，优先使用 antd 组件与 theme token，不引入 CSS 框架。
 - 响应式：≤960px 切换为单列布局并启用抽屉导航（`.site-nav-toggle`）。
 - 全局快捷键在 `web/src/lib/shortcuts.ts` 统一注册，必须在输入类元素内失效（`isTypingTarget`）；模态层要锁背景滚动并把 Tab 焦点限制在层内。

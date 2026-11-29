@@ -42,7 +42,9 @@
 
 - **页面头部按路由注入**：标题、描述、`canonical`、Open Graph 与 Twitter 卡片由后端直接写进入口 HTML，爬虫不执行 JS 也能拿到正确信息；后台与失效文章标记 `noindex`
 - 正文图片懒加载：进入视口附近才请求，加载完成淡入，失败时给出可见提示
-- RSS 2.0、sitemap.xml、SPA 深链接回退
+- RSS 2.0（最近 30 篇）、sitemap.xml（覆盖全部已发布文章）、robots.txt（屏蔽后台与接口并指向 sitemap）
+- 状态码语义：失效文章与未知前台路径返回 404（页面仍由前端渲染提示）、后台页面返回 200 且 `noindex`、缺失的静态资源返回 404 而不是回退成 HTML
+- SPA 深链接回退
 - JWT 鉴权、bcrypt 密码、参数化 SQL、上传文件类型嗅探（jpg / png / gif / webp / svg）与 8MB 体积上限、统一错误响应
 
 ## 界面一览
@@ -218,6 +220,7 @@ GET    /api/archive
 GET    /api/comments/recent?limit
 GET    /rss.xml
 GET    /sitemap.xml
+GET    /robots.txt
 ```
 
 鉴权接口（`Authorization: Bearer <token>`）：
@@ -259,7 +262,7 @@ go vet ./... && go test ./...
 cd web && npm run typecheck
 ```
 
-后端测试使用临时目录中的真实 SQLite 文件，覆盖鉴权、文章生命周期、草稿隔离、别名冲突、评论审核、设置持久化（含卷首诗句的行规整与句数上限）、RSS/sitemap 与 SPA 回退，以及入口 HTML 的头部注入（标题 / 分享卡片 / noindex 规则）与“生成分享卡片不累加阅读量”。
+后端测试使用临时目录中的真实 SQLite 文件，覆盖鉴权、文章生命周期、草稿隔离、别名冲突、评论审核、设置持久化（含卷首诗句的行规整与句数上限）、RSS/sitemap/robots 与 SPA 回退（含未知路径 404、缺失静态资源不回退 HTML），以及入口 HTML 的头部注入（标题 / 分享卡片 / noindex 规则）与“生成分享卡片不累加阅读量”。
 
 前端除类型检查外，改动样式或交互后还应重新 `npm run build` 并在浏览器里验证实际渲染——编译通过不代表运行时行为正确。
 

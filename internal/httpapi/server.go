@@ -76,6 +76,7 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/comments/recent", s.handleRecentComments)
 	mux.HandleFunc("GET /rss.xml", s.handleRSS)
 	mux.HandleFunc("GET /sitemap.xml", s.handleSitemap)
+	mux.HandleFunc("GET /robots.txt", s.handleRobots)
 }
 
 func (s *Server) registerAuth(mux *http.ServeMux) {

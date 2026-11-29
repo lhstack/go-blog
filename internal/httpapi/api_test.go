@@ -642,9 +642,90 @@ func TestSPAFallbackServesIndex(t *testing.T) {
 
 	resp := app.request(t, http.MethodGet, "/posts/some-deep-link", nil)
 	defer resp.Body.Close()
-	expectStatus(t, resp, http.StatusOK)
+	// 文章不存在时仍返回 index.html 让前端渲染提示，但状态码必须是 404：
+	// 返回 200 等于告诉爬虫“这个地址有内容”。
+	expectStatus(t, resp, http.StatusNotFound)
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Errorf("前端路由应回退到 index.html，实际内容类型 %q", ct)
+	}
+}
+
+func TestUnknownFrontRoutesAreNotOK(t *testing.T) {
+	app := newTestApp(t)
+
+	cases := map[string]int{
+		// 后台是真实存在的页面（前端要渲染登录/面板），只是不该被收录：状态码仍是 200。
+		// 不收录与不存在是两件事，混用会让浏览器控制台刷满 404。
+		"/admin":          http.StatusOK,
+		"/admin/settings": http.StatusOK,
+		// 完全未知的前台路径则是真的不存在。
+		"/no-such-page": http.StatusNotFound,
+	}
+	for path, want := range cases {
+		resp := app.request(t, http.MethodGet, path, nil)
+		expectStatus(t, resp, want)
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("%s 应返回 HTML，实际 %q", path, ct)
+		}
+		resp.Body.Close()
+	}
+}
+
+func TestMissingAssetReturns404NotHTML(t *testing.T) {
+	app := newTestApp(t)
+
+	// 发版后旧 chunk 失效、或手误写错资源路径时，回 HTML 会让浏览器把 index.html 当 JS 执行。
+	for _, path := range []string{"/assets/index-deadbeef.js", "/favicon.ico", "/assets/old.css"} {
+		resp := app.request(t, http.MethodGet, path, nil)
+		expectStatus(t, resp, http.StatusNotFound)
+		if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/html") {
+			t.Errorf("%s 不应回退为 HTML，实际 %q", path, ct)
+		}
+		resp.Body.Close()
+	}
+}
+
+func TestRobotsTxt(t *testing.T) {
+	app := newTestApp(t)
+
+	resp := app.request(t, http.MethodGet, "/robots.txt", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("robots.txt 内容类型应为纯文本，实际 %q", ct)
+	}
+	body := readBody(t, resp)
+	for _, want := range []string{"User-agent: *", "Disallow: /admin", "Disallow: /api/", "Sitemap: "} {
+		if !strings.Contains(body, want) {
+			t.Errorf("robots.txt 缺少 %q，实际内容:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "<html") {
+		t.Errorf("robots.txt 不应返回 HTML 页面:\n%s", body)
+	}
+}
+
+func TestSitemapCoversAllPublishedPosts(t *testing.T) {
+	app := newTestApp(t)
+
+	// 建 101 篇：超过列表接口单页上限 100，验证站点地图确实翻页取全量。
+	// 旧实现固定取 60 篇，第 61 篇之后永远不会进 sitemap。
+	const total = 101
+	for i := 0; i < total; i++ {
+		createPost(t, app, model.PostInput{
+			Title:   "批量文章 " + strconv.Itoa(i),
+			Content: "正文内容",
+			Status:  model.PostPublished,
+		})
+	}
+
+	resp := app.request(t, http.MethodGet, "/sitemap.xml", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+
+	body := readBody(t, resp)
+	if got := strings.Count(body, "<loc>"); got < total+3 {
+		t.Errorf("站点地图应覆盖全部 %d 篇文章加 3 个固定页，实际 %d 条", total, got)
 	}
 }
 
@@ -693,28 +774,33 @@ func TestIndexHeadInjectedPerRoute(t *testing.T) {
 	cases := []struct {
 		name    string
 		path    string
+		status  int
 		want    []string
 		notWant []string
 	}{
 		{
-			name: "首页带站点标题与描述",
-			path: "/",
-			want: []string{"<title>", "og:type", "canonical", "twitter:card"},
+			name:   "首页带站点标题与描述",
+			path:   "/",
+			status: http.StatusOK,
+			want:   []string{"<title>", "og:type", "canonical", "twitter:card"},
 		},
 		{
-			name: "文章页带文章标题与绝对封面",
-			path: "/posts/" + post.Slug,
-			want: []string{"分享卡片测试", "一段用于分享卡片的摘要。", `property="og:type" content="article"`, "/uploads/card.png"},
+			name:   "文章页带文章标题与绝对封面",
+			path:   "/posts/" + post.Slug,
+			status: http.StatusOK,
+			want:   []string{"分享卡片测试", "一段用于分享卡片的摘要。", `property="og:type" content="article"`, "/uploads/card.png"},
 		},
 		{
 			name:    "不存在的文章标记为不收录",
 			path:    "/posts/not-exist",
+			status:  http.StatusNotFound,
 			want:    []string{"noindex, nofollow"},
 			notWant: []string{`content="article"`},
 		},
 		{
-			name:    "后台页面标记为不收录",
+			name:    "后台页面标记为不收录但仍是 200",
 			path:    "/admin/posts",
+			status:  http.StatusOK,
 			want:    []string{"noindex, nofollow", "管理后台"},
 			notWant: []string{"canonical"},
 		},
@@ -724,7 +810,7 @@ func TestIndexHeadInjectedPerRoute(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := app.request(t, http.MethodGet, tc.path, nil)
 			defer resp.Body.Close()
-			expectStatus(t, resp, http.StatusOK)
+			expectStatus(t, resp, tc.status)
 
 			body := readBody(t, resp)
 			for _, want := range tc.want {
