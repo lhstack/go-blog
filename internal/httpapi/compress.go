@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -163,24 +164,6 @@ func appendVary(header http.Header, value string) {
 	header.Add("Vary", value)
 }
 
-// withCompression 对文本类响应启用 gzip 压缩。
-// SPA 入口与带哈希的静态资源都会经过这里，是首屏流量最大的一块。
-func withCompression(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !acceptsGzip(r) || r.Method == http.MethodHead {
-			next.ServeHTTP(w, r)
-			return
-		}
-		writer := &compressResponseWriter{ResponseWriter: w}
-		defer writer.Close()
-		next.ServeHTTP(writer, r)
-	})
-}
-
-// 保证 compressResponseWriter 满足 http.Flusher，
-// 否则流式响应（如未来的实时接口）会因为缺少接口而退化。
-var _ http.Flusher = (*compressResponseWriter)(nil)
-
 // Flush 在压缩模式下先冲刷 gzip 缓冲，再通知底层。
 func (w *compressResponseWriter) Flush() {
 	if w.gzipWriter != nil {
@@ -189,4 +172,205 @@ func (w *compressResponseWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// 保证 compressResponseWriter 满足 http.Flusher，
+// 否则流式响应（如未来的实时接口）会因为缺少接口而退化。
+var _ http.Flusher = (*compressResponseWriter)(nil)
+
+// 压缩缓存只服务于构建产物，规模由 assets 目录的文件数决定；
+// 上限是防止异常请求把内存撑爆的保险。
+const (
+	compressCacheMaxEntries = 256
+	compressCacheMaxBytes   = 64 << 20
+)
+
+// compressedAsset 是一份已压缩的不可变静态资源。
+type compressedAsset struct {
+	contentType string
+	body        []byte
+}
+
+// assetCompressCache 缓存带内容哈希的静态资源的压缩结果。
+//
+// 这些资源的 URL 里带内容哈希，同名即同内容且长期不可变，
+// 因此压缩一次即可复用。不缓存会让每个访客都重复承担压缩大包的 CPU 成本
+// （antd 主包单次约 28ms）。
+type assetCompressCache struct {
+	mu      sync.Mutex
+	entries map[string]*compressedAsset
+	bytes   int
+}
+
+func newAssetCompressCache() *assetCompressCache {
+	return &assetCompressCache{entries: make(map[string]*compressedAsset)}
+}
+
+func (c *assetCompressCache) get(key string) (*compressedAsset, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	asset, ok := c.entries[key]
+	return asset, ok
+}
+
+func (c *assetCompressCache) put(key string, asset *compressedAsset) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.entries) >= compressCacheMaxEntries || c.bytes+len(asset.body) > compressCacheMaxBytes {
+		return
+	}
+	if _, exists := c.entries[key]; exists {
+		return
+	}
+	c.entries[key] = asset
+	c.bytes += len(asset.body)
+}
+
+// isImmutableAsset 判断请求是否指向带内容哈希的构建产物。
+// 只有这些资源值得缓存压缩结果：其它路径的内容随时可能变化。
+func isImmutableAsset(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	// Range 请求要求返回原始字节区间，压缩会破坏 Content-Range 语义。
+	if r.Header.Get("Range") != "" {
+		return false
+	}
+	clean := strings.TrimPrefix(r.URL.Path, "/")
+	return strings.HasPrefix(clean, "assets/")
+}
+
+// bufferResponse 把下游写出完整捕获下来，供压缩后缓存。
+type bufferResponse struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (b *bufferResponse) Header() http.Header { return b.header }
+
+func (b *bufferResponse) WriteHeader(status int) {
+	if b.status == 0 {
+		b.status = status
+	}
+}
+
+func (b *bufferResponse) Write(data []byte) (int, error) {
+	if b.status == 0 {
+		b.status = http.StatusOK
+	}
+	return b.body.Write(data)
+}
+
+// gzipBytes 压缩一段字节，返回压缩结果。
+func gzipBytes(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	writer := gzipWriterPool.Get().(*gzip.Writer)
+	writer.Reset(&buf)
+	_, err := writer.Write(data)
+	if closeErr := writer.Close(); err == nil {
+		err = closeErr
+	}
+	writer.Reset(io.Discard)
+	gzipWriterPool.Put(writer)
+	if err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// serveCompressedAsset 先查缓存，未命中时渲染并压缩一次后存下。
+func (s *Server) serveCompressedAsset(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	key := r.URL.Path
+	if asset, ok := s.compressCache.get(key); ok {
+		w.Header().Set("Content-Type", asset.contentType)
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(asset.body)))
+		appendVary(w.Header(), "Accept-Encoding")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(asset.body)
+		return
+	}
+
+	// 未命中：完整捕获下游响应，只在确认是可压缩的 200 响应时才缓存。
+	buffer := &bufferResponse{header: make(http.Header)}
+	next.ServeHTTP(buffer, r)
+
+	for name, values := range buffer.header {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+
+	contentType := buffer.header.Get("Content-Type")
+	body := buffer.body.Bytes()
+	cacheable := buffer.status == http.StatusOK &&
+		buffer.header.Get("Content-Encoding") == "" &&
+		len(body) >= compressMinSize &&
+		isCompressible(contentType)
+
+	if !cacheable {
+		// 不可缓存（例如 404 或已压缩内容）：按原样输出，只补 Vary。
+		appendVary(w.Header(), "Accept-Encoding")
+		if buffer.status != 0 {
+			w.WriteHeader(buffer.status)
+		}
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+		return
+	}
+
+	compressed, err := gzipBytes(body)
+	if err != nil {
+		// 压缩失败时退回未压缩内容，不向客户端暴露内部错误。
+		w.Header().Del("Content-Length")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+		return
+	}
+
+	s.compressCache.put(key, &compressedAsset{contentType: contentType, body: compressed})
+
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+	appendVary(w.Header(), "Accept-Encoding")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(compressed)
+}
+
+// withCompression 对文本类响应启用 gzip 压缩。
+// 带内容哈希的静态资源走压缩缓存，避免每个请求重复压缩大包。
+func (s *Server) withCompression(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isImmutableAsset(r) {
+			s.serveCompressedAsset(w, r, next)
+			return
+		}
+		if r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Range 请求要求返回原始字节区间，整体压缩会破坏区间语义，直接放行。
+		if r.Header.Get("Range") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writer := &compressResponseWriter{ResponseWriter: w}
+		defer writer.Close()
+		next.ServeHTTP(writer, r)
+	})
 }

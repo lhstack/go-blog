@@ -78,7 +78,8 @@ data/                 运行时数据：goblog.db、jwt.secret、uploads/（不�
 - 字段校验失败由 service 返回 `*service.ValidationError`（可累积多个字段），HTTP 层转 400 并返回 `fields`。
 - 可预期错误显式映射：未登录/令牌失效 401、资源不存在 404、冲突 409、超出频率 429。
 - 限流统一用 `internal/httpapi/ratelimit.go` 的 `rateLimiter`（滑动窗口 + 失败计数）：新增公开写入接口时先挂限流，超限返回 429 并带 `Retry-After`。登录需按“账号 + IP”双维度限流。
-- 响应压缩统一由 `internal/httpapi/compress.go` 的 `withCompression` 处理，默认只在 `Handler` 里挂一次。自定义 `ResponseWriter` 时不得推迟 `WriteHeader`（无响应体的 204/304 会丢状态码）。
+- 响应压缩统一由 `internal/httpapi/compress.go` 的 `(*Server).withCompression` 处理，默认只在 `Handler` 里挂一次。自定义 `ResponseWriter` 时不得推迟 `WriteHeader`（无响应体的 204/304 会丢状态码）。
+- 带内容哈希的 `/assets/` 资源走压缩缓存（`assetCompressCache`），只缓存 200 + 可压缩 + 未编码的响应；Range 请求一律不压缩，否则会破坏字节区间语义。新增不可变静态资源目录时同步 `isImmutableAsset`。
 - `/api/health` 必须校验数据库可用性，异常返回 503；不要退回固定 `{"status":"ok"}`。
 - 内部错误记录 slog 并返回 500，不向客户端泄露细节；不在 HTTP 层兜底吞掉 service 错误。
 - 没有明确契约时不加静默 fallback、降级或默认值。

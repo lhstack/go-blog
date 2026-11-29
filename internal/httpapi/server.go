@@ -37,24 +37,27 @@ type Server struct {
 	loginLimits *rateLimiter
 	loginIP     *rateLimiter
 	commentRate *rateLimiter
+	// compressCache 缓存不可变静态资源的压缩结果，避免每个请求重复压缩。
+	compressCache *assetCompressCache
 }
 
 // New 构造 Server。
 func New(deps Dependencies) *Server {
 	return &Server{
-		auth:        deps.Auth,
-		posts:       deps.Posts,
-		comments:    deps.Comments,
-		settings:    deps.Settings,
-		media:       deps.Media,
-		assets:      deps.Assets,
-		assetFS:     deps.AssetFS,
-		index:       newIndexHandler(deps.AssetFS),
-		siteURL:     deps.SiteURL,
-		ping:        deps.Ping,
-		loginLimits: newRateLimiter(loginFailLimit, loginFailWindow),
-		loginIP:     newRateLimiter(loginIPFailLimit, loginFailWindow),
-		commentRate: newRateLimiter(commentRateLimit, commentRateWindow),
+		auth:          deps.Auth,
+		posts:         deps.Posts,
+		comments:      deps.Comments,
+		settings:      deps.Settings,
+		media:         deps.Media,
+		assets:        deps.Assets,
+		assetFS:       deps.AssetFS,
+		index:         newIndexHandler(deps.AssetFS),
+		siteURL:       deps.SiteURL,
+		ping:          deps.Ping,
+		loginLimits:   newRateLimiter(loginFailLimit, loginFailWindow),
+		loginIP:       newRateLimiter(loginIPFailLimit, loginFailWindow),
+		commentRate:   newRateLimiter(commentRateLimit, commentRateWindow),
+		compressCache: newAssetCompressCache(),
 	}
 }
 
@@ -71,7 +74,7 @@ func (s *Server) Handler(corsOrigin, uploadDir string) http.Handler {
 	handler = withCORS(corsOrigin, handler)
 	handler = withRecovery(handler)
 	handler = withLogging(handler)
-	handler = withCompression(handler)
+	handler = s.withCompression(handler)
 	return handler
 }
 
