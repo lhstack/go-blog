@@ -2,7 +2,9 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -44,6 +46,12 @@ func hasBuiltIndex() bool {
 
 func newTestApp(t *testing.T) *testApp {
 	t.Helper()
+	return newTestAppWith(t, nil)
+}
+
+// newTestAppWith 允许用例在注入前调整依赖，例如替换健康检查的探测函数。
+func newTestAppWith(t *testing.T, mutate func(*httpapi.Dependencies)) *testApp {
+	t.Helper()
 
 	dir := t.TempDir()
 	db, err := database.Open(t.Context(), filepath.Join(dir, "test.db"))
@@ -62,7 +70,7 @@ func newTestApp(t *testing.T) *testApp {
 	comments := service.NewCommentService(repo.Cmt, repo.Post, settings)
 	media := service.NewMediaService(t.TempDir())
 
-	handler := httpapi.New(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Auth:     auth,
 		Posts:    posts,
 		Comments: comments,
@@ -70,7 +78,13 @@ func newTestApp(t *testing.T) *testApp {
 		Media:    media,
 		Assets:   webassets.Handler(),
 		AssetFS:  webassets.FS(),
-	}).Handler("", dir)
+		Ping:     db.PingContext,
+	}
+	if mutate != nil {
+		mutate(&deps)
+	}
+
+	handler := httpapi.New(deps).Handler("", dir)
 
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -160,8 +174,16 @@ func TestHealthAndSiteInfo(t *testing.T) {
 	app := newTestApp(t)
 
 	resp := app.request(t, http.MethodGet, "/api/health", nil)
-	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusOK)
+	var health map[string]string
+	decode(t, resp, &health)
+	resp.Body.Close()
+	if health["status"] != "ok" {
+		t.Errorf("health 应报告 ok，实际 %v", health)
+	}
+	if health["database"] != "ok" {
+		t.Errorf("health 应报告数据库可用，实际 %v", health)
+	}
 
 	resp = app.request(t, http.MethodGet, "/api/site", nil)
 	defer resp.Body.Close()
@@ -180,6 +202,24 @@ func TestHealthAndSiteInfo(t *testing.T) {
 	}
 }
 
+// TestHealthReportsDatabaseFailure 验证数据库不可用时探活返回 503，
+// 而不是无论如何都报 ok（否则编排器无法据此重启或摘流量）。
+func TestHealthReportsDatabaseFailure(t *testing.T) {
+	app := newTestAppWith(t, func(deps *httpapi.Dependencies) {
+		deps.Ping = func(context.Context) error { return errors.New("数据库已关闭") }
+	})
+
+	resp := app.request(t, http.MethodGet, "/api/health", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusServiceUnavailable)
+
+	var health map[string]string
+	decode(t, resp, &health)
+	if health["status"] != "degraded" {
+		t.Errorf("应报告 degraded，实际 %v", health)
+	}
+}
+
 func TestLoginRejectsWrongPassword(t *testing.T) {
 	app := newTestApp(t)
 
@@ -189,6 +229,33 @@ func TestLoginRejectsWrongPassword(t *testing.T) {
 	})
 	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusUnauthorized)
+}
+
+// TestLoginRateLimitedAfterRepeatedFailures 验证连续失败后返回 429 并带 Retry-After。
+// 注意：每个用例都是独立的 Server 实例，因此这里的失败次数从 0 开始计。
+func TestLoginRateLimitedAfterRepeatedFailures(t *testing.T) {
+	app := newTestApp(t)
+
+	const attempts = 10 // 与 ratelimit.go 的 loginFailLimit 一致
+	for i := 0; i < attempts; i++ {
+		resp := app.request(t, http.MethodPost, "/api/auth/login", map[string]string{
+			"username": "admin",
+			"password": "wrong-password",
+		})
+		expectStatus(t, resp, http.StatusUnauthorized)
+		resp.Body.Close()
+	}
+
+	// 达到上限后，即使密码正确也应被拦下。
+	resp := app.request(t, http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin",
+		"password": "admin123",
+	})
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusTooManyRequests)
+	if retry := resp.Header.Get("Retry-After"); retry == "" {
+		t.Error("429 应带 Retry-After 头")
+	}
 }
 
 func TestAdminRequiresToken(t *testing.T) {

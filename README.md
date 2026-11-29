@@ -45,6 +45,9 @@
 - RSS 2.0（最近 30 篇）、sitemap.xml（覆盖全部已发布文章）、robots.txt（屏蔽后台与接口并指向 sitemap）
 - 状态码语义：失效文章与未知前台路径返回 404（页面仍由前端渲染提示）、后台页面返回 200 且 `noindex`、缺失的静态资源返回 404 而不是回退成 HTML
 - SPA 深链接回退
+- 响应压缩：文本、JSON、XML、RSS 与带哈希的 JS/CSS 走 gzip（`BestSpeed`，≥1KB 才压），antd 主包 1.17MB → 442KB；图片等已压缩格式跳过
+- 登录限流（按账号 + IP 双维度，10 次失败锁 5 分钟）与评论限流（单 IP 10 分钟 8 条），超限返回 429 并带 `Retry-After`
+- `/api/health` 真实探活：检查数据库可用性，异常时返回 503 `degraded`
 - JWT 鉴权、bcrypt 密码、参数化 SQL、上传文件类型嗅探（jpg / png / gif / webp / svg）与 8MB 体积上限、统一错误响应
 
 ## 界面一览
@@ -208,7 +211,7 @@ images/                README 截图
 公开接口：
 
 ```
-GET    /api/health
+GET    /api/health          # 进程 + 数据库状态，异常返回 503
 GET    /api/site
 GET    /api/posts?page&pageSize&tag&category&q&featured
 GET    /api/posts/{slug}

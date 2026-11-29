@@ -1,16 +1,30 @@
 package httpapi
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"goblog/internal/model"
 	"goblog/internal/service"
 	"goblog/internal/store"
 )
 
+// handleHealth 报告服务与数据库可用性。
+// 只回固定字符串的探活等于没探：数据库不可用时照样返回 200，编排器不会重启也不会摘流量。
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if s.ping == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	if err := s.ping(r.Context()); err != nil {
+		slog.Error("健康检查失败", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "database": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "ok"})
 }
 
 func (s *Server) handleSite(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +78,13 @@ func (s *Server) handlePublicComments(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
+	// 评论是公开写入接口，按 IP 限流防止脚本刷库；正常读者远达不到这个频率。
+	ip := clientIP(r)
+	if !s.commentRate.allow(ip) {
+		writeTooManyRequests(w, s.commentRate.retryAfter(ip), "评论提交过于频繁，请稍后再试")
+		return
+	}
+
 	var input model.CommentInput
 	if !decodeJSON(w, r, &input) {
 		return
@@ -73,8 +94,9 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	status := http.StatusCreated
-	writeJSON(w, status, map[string]any{
+	// 只统计成功提交，校验失败的请求不占用配额。
+	s.commentRate.fail(ip)
+	writeJSON(w, http.StatusCreated, map[string]any{
 		"comment": comment,
 		"visible": visible,
 		"message": commentResultMessage(visible),
@@ -289,11 +311,29 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &payload) {
 		return
 	}
+
+	// 双层限流：单账号防猜密码，单 IP 防轮换用户名撞库。
+	// 只有失败才计数，成功登录会清除该账号的计数。
+	accountKey := strings.ToLower(strings.TrimSpace(payload.Username))
+	ip := clientIP(r)
+	if !s.loginLimits.allow(accountKey) || !s.loginIP.allow(ip) {
+		retry := max(s.loginLimits.retryAfter(accountKey), s.loginIP.retryAfter(ip))
+		writeTooManyRequests(w, retry, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
 	session, err := s.auth.Login(r.Context(), payload.Username, payload.Password)
 	if err != nil {
+		if errors.Is(err, service.ErrInvalidCredentials) {
+			s.loginLimits.fail(accountKey)
+			s.loginIP.fail(ip)
+		}
 		writeServiceError(w, err)
 		return
 	}
+
+	s.loginLimits.reset(accountKey)
+	s.loginIP.reset(ip)
 	writeJSON(w, http.StatusOK, session)
 }
 
