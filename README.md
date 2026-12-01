@@ -19,6 +19,8 @@
 
 - 首页：卷首（标题 / 副标题 / 多句轮流展示的卷首诗 / 朱砂闲章）+ 精选 + 最新文章
 - 文章列表（搜索、标签、分类筛选）、文章详情、时间归档、关于页
+- **命令面板**：`Ctrl/⌘ + K` 或 `/` 唤出（前后台通用），可搜索文章、跳转页面、按标签 / 分类筛选、切换昼夜；方向键选择、回车打开
+- **键盘导航**：`g h` 首页、`g p` 文章、`g a` 归档、`g f` 关于；输入框内不会误触
 - 顶部阅读进度条、右下「归卷」回到顶部按钮、路由切换自动回顶
 - 主题跟随系统，也可在浮坞里手动选昼 / 夜；背景音乐在切到其它标签页时自动挂起、返回时恢复
 
@@ -34,10 +36,19 @@
 **后台**
 
 - 概览统计、文章管理、评论审核、站点设置、图片上传、密码修改
+- 后台同样可用命令面板，无需先回前台再搜索
 
 **输出与安全**
 
-- RSS 2.0、sitemap.xml、SPA 深链接回退
+- **页面头部按路由注入**：标题、描述、`canonical`、Open Graph 与 Twitter 卡片由后端直接写进入口 HTML，爬虫不执行 JS 也能拿到正确信息；后台与失效文章标记 `noindex`
+- 正文图片懒加载：进入视口附近才请求，加载完成淡入，失败时给出可见提示
+- RSS 2.0（最近 30 篇）、sitemap.xml（覆盖全部已发布文章）、robots.txt（屏蔽后台与接口并指向 sitemap）
+- 状态码语义：失效文章与未知前台路径返回 404（页面仍由前端渲染提示）、后台页面返回 200 且 `noindex`、缺失的静态资源返回 404 而不是回退成 HTML
+- SPA 深链接回退
+- 响应压缩：文本、JSON、XML、RSS 与带哈希的 JS/CSS 走 gzip（`BestSpeed`，≥1KB 才压），antd 主包 1.17MB → 442KB；图片等已压缩格式跳过
+- 压缩缓存：`/assets/` 下带内容哈希的资源压缩一次后复用（含 `Content-Length`），冷启动 16ms → 命中 3ms；Range 请求与 HEAD 正确跳过
+- 登录限流（按账号 + IP 双维度，10 次失败锁 5 分钟）与评论限流（单 IP 10 分钟 8 条），超限返回 429 并带 `Retry-After`
+- `/api/health` 真实探活：检查数据库可用性，异常时返回 503 `degraded`
 - JWT 鉴权、bcrypt 密码、参数化 SQL、上传文件类型嗅探（jpg / png / gif / webp / svg）与 8MB 体积上限、统一错误响应
 
 ## 界面一览
@@ -134,7 +145,7 @@ make all      # 前端构建到 internal/webassets/dist，再编译 bin/goblog
 
 打开 <http://127.0.0.1:8080>。
 
-> 前端构建产物不入库（`internal/webassets/dist/` 仅保留占位文件）。直接 `go build` 前必须先 `npm run build`，否则 `embed` 找不到可嵌入文件。
+> 前端构建产物不入库（`internal/webassets/dist/` 仅保留占位文件）。占位文件由 `web/public/.gitkeep` 在每次构建时复制过去——Vite 的 `emptyOutDir` 会清空产物目录，若不补回，提交后再克隆的仓库会因 `//go:embed all:dist` 找不到文件而编译失败。
 
 等价的直接命令：
 
@@ -200,7 +211,7 @@ images/                README 截图
 公开接口：
 
 ```
-GET    /api/health
+GET    /api/health          # 进程 + 数据库状态，异常返回 503
 GET    /api/site
 GET    /api/posts?page&pageSize&tag&category&q&featured
 GET    /api/posts/{slug}
@@ -212,6 +223,7 @@ GET    /api/archive
 GET    /api/comments/recent?limit
 GET    /rss.xml
 GET    /sitemap.xml
+GET    /robots.txt
 ```
 
 鉴权接口（`Authorization: Bearer <token>`）：
@@ -253,7 +265,7 @@ go vet ./... && go test ./...
 cd web && npm run typecheck
 ```
 
-后端测试使用临时目录中的真实 SQLite 文件，覆盖鉴权、文章生命周期、草稿隔离、别名冲突、评论审核、设置持久化（含卷首诗句的行规整与句数上限）、RSS/sitemap 与 SPA 回退。
+后端测试使用临时目录中的真实 SQLite 文件，覆盖鉴权、文章生命周期、草稿隔离、别名冲突、评论审核、设置持久化（含卷首诗句的行规整与句数上限）、RSS/sitemap/robots 与 SPA 回退（含未知路径 404、缺失静态资源不回退 HTML），以及入口 HTML 的头部注入（标题 / 分享卡片 / noindex 规则）与“生成分享卡片不累加阅读量”。
 
 前端除类型检查外，改动样式或交互后还应重新 `npm run build` 并在浏览器里验证实际渲染——编译通过不代表运行时行为正确。
 
@@ -313,6 +325,6 @@ limitations under the License.
 
 ## 已知限制
 
-- `Makefile` 的 `web` 目标缺少规则头（`.PHONY: web` 之后直接跟缩进命令），GNU make 会报 `recipe commences before first target`；在此修复前请用上文给出的直接命令。
+- 入口 HTML 的头部由服务端注入，但页面正文仍是纯 SPA 渲染：分享卡片与搜索引擘的标题 / 描述正确，正文内容依赖浏览器执行 JS。
 - 仅在 Chromium 上做过端到端验证，Firefox / Safari 未测。
 - 后台没有批量发布 / 转草稿能力（后端也未提供批量接口）。

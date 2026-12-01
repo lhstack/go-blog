@@ -6,12 +6,15 @@ import {
   HomeOutlined,
   LogoutOutlined,
   PlusOutlined,
+  SearchOutlined,
   SettingOutlined,
 } from '@ant-design/icons'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext'
 import { useSite } from '../../context/SiteContext'
 import { AtmosphereDock } from '../../components/AtmosphereDock'
+import { CommandPalette } from '../../components/CommandPalette'
+import { useCommandPaletteShortcut } from '../../lib/shortcuts'
 
 const menuItems = [
   { key: '/admin', icon: <DashboardOutlined />, label: <Link to="/admin">概览</Link> },
@@ -26,6 +29,8 @@ export function AdminLayout() {
   const navigate = useNavigate()
   const { profile, logout } = useAuth()
   const { site } = useSite()
+  // 后台也能用同一个命令面板跳转与搜索，不必先回前台。
+  const palette = useCommandPaletteShortcut()
 
   const selectedKey =
     menuItems
@@ -47,6 +52,16 @@ export function AdminLayout() {
           </Link>
           <div style={{ flex: 1 }} />
           <Space size={8}>
+            <button
+              type="button"
+              className="site-search-trigger"
+              onClick={palette.openPalette}
+              title="搜索文章（⌘K）"
+              aria-label="搜索文章"
+            >
+              <SearchOutlined />
+              <span className="site-search-trigger__label">搜索</span>
+            </button>
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>
               {profile?.displayName || profile?.username}
             </Typography.Text>
@@ -80,6 +95,7 @@ export function AdminLayout() {
         </div>
       </main>
       <AtmosphereDock />
+      <CommandPalette open={palette.open} onClose={palette.closePalette} />
     </div>
   )
 }

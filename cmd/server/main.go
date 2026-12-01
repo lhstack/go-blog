@@ -79,6 +79,7 @@ func run() error {
 		Assets:   webassets.Handler(),
 		AssetFS:  webassets.FS(),
 		SiteURL:  cfg.SiteURL,
+		Ping:     db.PingContext,
 	})
 
 	server := &http.Server{

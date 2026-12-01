@@ -1,8 +1,9 @@
 import { Button, Drawer, Space } from 'antd'
-import { GithubOutlined, MailOutlined, MenuOutlined, SettingOutlined } from '@ant-design/icons'
+import { GithubOutlined, MailOutlined, MenuOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons'
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useSite } from '../context/SiteContext'
+import { paletteShortcutHint } from '../lib/shortcuts'
 
 const navItems = [
   { path: '/', label: '首页' },
@@ -12,7 +13,8 @@ const navItems = [
 ]
 
 // SiteHeader 渲染品牌、主导航与快捷入口。窄屏时导航收进抽屉，避免横向裁切。
-export function SiteHeader() {
+// onOpenPalette 由 PublicLayout 注入，用于打开命令面板。
+export function SiteHeader({ onOpenPalette }: { onOpenPalette?: () => void }) {
   const { site } = useSite()
   const location = useLocation()
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -53,6 +55,19 @@ export function SiteHeader() {
 
         <div className="site-header__actions">
           <Space size={2}>
+            {onOpenPalette && (
+              <button
+                type="button"
+                className="site-search-trigger"
+                onClick={onOpenPalette}
+                title="搜索文章（按 / 或 ⌘K）"
+                aria-label="搜索文章"
+              >
+                <SearchOutlined />
+                <span className="site-search-trigger__label">搜索</span>
+                <kbd className="site-search-trigger__kbd">{paletteShortcutHint}</kbd>
+              </button>
+            )}
             {settings?.github && (
               <Button
                 className="site-header__social"

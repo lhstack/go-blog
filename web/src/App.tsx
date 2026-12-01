@@ -2,6 +2,7 @@ import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { PublicLayout } from './components/PublicLayout'
 import { ErrorResult, Loading } from './components/Feedback'
+import { usePageMeta } from './lib/usePageMeta'
 import { useAuth } from './context/AuthContext'
 import { HomePage } from './pages/HomePage'
 
@@ -99,10 +100,18 @@ export function AppRoutes() {
         path="*"
         element={
           <PublicLayout>
-            <ErrorResult status="404" title="页面不存在" description="你访问的地址可能已被移动或删除。" />
+            <NotFoundPage />
           </PublicLayout>
         }
       />
     </Routes>
+  )
+}
+
+// NotFoundPage 为未匹配路由声明 noindex，避免搜索引擘收录无效地地址。
+function NotFoundPage() {
+  usePageMeta({ title: '页面不存在', noIndex: true })
+  return (
+    <ErrorResult status="404" title="页面不存在" description="你访问的地址可能已被移动或删除。" />
   )
 }

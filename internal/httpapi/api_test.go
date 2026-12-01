@@ -2,8 +2,11 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -25,9 +28,29 @@ import (
 type testApp struct {
 	server *httptest.Server
 	token  string
+	// hasAssets 表示内嵌的前端产物存在（仓库里只提交占位文件，新克隆默认没有）。
+	// 依赖真实 index.html 的用例据此跳过，而不是伪装通过。
+	hasAssets bool
+}
+
+const markerStart = "<!-- meta:start -->"
+
+// hasBuiltIndex 判断内嵌产物里是否有真正的前端构建结果。
+func hasBuiltIndex() bool {
+	data, err := fs.ReadFile(webassets.FS(), "index.html")
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(data, []byte(markerStart))
 }
 
 func newTestApp(t *testing.T) *testApp {
+	t.Helper()
+	return newTestAppWith(t, nil)
+}
+
+// newTestAppWith 允许用例在注入前调整依赖，例如替换健康检查的探测函数。
+func newTestAppWith(t *testing.T, mutate func(*httpapi.Dependencies)) *testApp {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -47,7 +70,7 @@ func newTestApp(t *testing.T) *testApp {
 	comments := service.NewCommentService(repo.Cmt, repo.Post, settings)
 	media := service.NewMediaService(t.TempDir())
 
-	handler := httpapi.New(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Auth:     auth,
 		Posts:    posts,
 		Comments: comments,
@@ -55,12 +78,18 @@ func newTestApp(t *testing.T) *testApp {
 		Media:    media,
 		Assets:   webassets.Handler(),
 		AssetFS:  webassets.FS(),
-	}).Handler("", dir)
+		Ping:     db.PingContext,
+	}
+	if mutate != nil {
+		mutate(&deps)
+	}
+
+	handler := httpapi.New(deps).Handler("", dir)
 
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	app := &testApp{server: server}
+	app := &testApp{server: server, hasAssets: hasBuiltIndex()}
 	app.token = app.login(t, "admin", "admin123")
 	return app
 }
@@ -145,8 +174,16 @@ func TestHealthAndSiteInfo(t *testing.T) {
 	app := newTestApp(t)
 
 	resp := app.request(t, http.MethodGet, "/api/health", nil)
-	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusOK)
+	var health map[string]string
+	decode(t, resp, &health)
+	resp.Body.Close()
+	if health["status"] != "ok" {
+		t.Errorf("health 应报告 ok，实际 %v", health)
+	}
+	if health["database"] != "ok" {
+		t.Errorf("health 应报告数据库可用，实际 %v", health)
+	}
 
 	resp = app.request(t, http.MethodGet, "/api/site", nil)
 	defer resp.Body.Close()
@@ -165,6 +202,24 @@ func TestHealthAndSiteInfo(t *testing.T) {
 	}
 }
 
+// TestHealthReportsDatabaseFailure 验证数据库不可用时探活返回 503，
+// 而不是无论如何都报 ok（否则编排器无法据此重启或摘流量）。
+func TestHealthReportsDatabaseFailure(t *testing.T) {
+	app := newTestAppWith(t, func(deps *httpapi.Dependencies) {
+		deps.Ping = func(context.Context) error { return errors.New("数据库已关闭") }
+	})
+
+	resp := app.request(t, http.MethodGet, "/api/health", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusServiceUnavailable)
+
+	var health map[string]string
+	decode(t, resp, &health)
+	if health["status"] != "degraded" {
+		t.Errorf("应报告 degraded，实际 %v", health)
+	}
+}
+
 func TestLoginRejectsWrongPassword(t *testing.T) {
 	app := newTestApp(t)
 
@@ -174,6 +229,33 @@ func TestLoginRejectsWrongPassword(t *testing.T) {
 	})
 	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusUnauthorized)
+}
+
+// TestLoginRateLimitedAfterRepeatedFailures 验证连续失败后返回 429 并带 Retry-After。
+// 注意：每个用例都是独立的 Server 实例，因此这里的失败次数从 0 开始计。
+func TestLoginRateLimitedAfterRepeatedFailures(t *testing.T) {
+	app := newTestApp(t)
+
+	const attempts = 10 // 与 ratelimit.go 的 loginFailLimit 一致
+	for i := 0; i < attempts; i++ {
+		resp := app.request(t, http.MethodPost, "/api/auth/login", map[string]string{
+			"username": "admin",
+			"password": "wrong-password",
+		})
+		expectStatus(t, resp, http.StatusUnauthorized)
+		resp.Body.Close()
+	}
+
+	// 达到上限后，即使密码正确也应被拦下。
+	resp := app.request(t, http.MethodPost, "/api/auth/login", map[string]string{
+		"username": "admin",
+		"password": "admin123",
+	})
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusTooManyRequests)
+	if retry := resp.Header.Get("Retry-After"); retry == "" {
+		t.Error("429 应带 Retry-After 头")
+	}
 }
 
 func TestAdminRequiresToken(t *testing.T) {
@@ -627,9 +709,90 @@ func TestSPAFallbackServesIndex(t *testing.T) {
 
 	resp := app.request(t, http.MethodGet, "/posts/some-deep-link", nil)
 	defer resp.Body.Close()
-	expectStatus(t, resp, http.StatusOK)
+	// 文章不存在时仍返回 index.html 让前端渲染提示，但状态码必须是 404：
+	// 返回 200 等于告诉爬虫“这个地址有内容”。
+	expectStatus(t, resp, http.StatusNotFound)
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Errorf("前端路由应回退到 index.html，实际内容类型 %q", ct)
+	}
+}
+
+func TestUnknownFrontRoutesAreNotOK(t *testing.T) {
+	app := newTestApp(t)
+
+	cases := map[string]int{
+		// 后台是真实存在的页面（前端要渲染登录/面板），只是不该被收录：状态码仍是 200。
+		// 不收录与不存在是两件事，混用会让浏览器控制台刷满 404。
+		"/admin":          http.StatusOK,
+		"/admin/settings": http.StatusOK,
+		// 完全未知的前台路径则是真的不存在。
+		"/no-such-page": http.StatusNotFound,
+	}
+	for path, want := range cases {
+		resp := app.request(t, http.MethodGet, path, nil)
+		expectStatus(t, resp, want)
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("%s 应返回 HTML，实际 %q", path, ct)
+		}
+		resp.Body.Close()
+	}
+}
+
+func TestMissingAssetReturns404NotHTML(t *testing.T) {
+	app := newTestApp(t)
+
+	// 发版后旧 chunk 失效、或手误写错资源路径时，回 HTML 会让浏览器把 index.html 当 JS 执行。
+	for _, path := range []string{"/assets/index-deadbeef.js", "/favicon.ico", "/assets/old.css"} {
+		resp := app.request(t, http.MethodGet, path, nil)
+		expectStatus(t, resp, http.StatusNotFound)
+		if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/html") {
+			t.Errorf("%s 不应回退为 HTML，实际 %q", path, ct)
+		}
+		resp.Body.Close()
+	}
+}
+
+func TestRobotsTxt(t *testing.T) {
+	app := newTestApp(t)
+
+	resp := app.request(t, http.MethodGet, "/robots.txt", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("robots.txt 内容类型应为纯文本，实际 %q", ct)
+	}
+	body := readBody(t, resp)
+	for _, want := range []string{"User-agent: *", "Disallow: /admin", "Disallow: /api/", "Sitemap: "} {
+		if !strings.Contains(body, want) {
+			t.Errorf("robots.txt 缺少 %q，实际内容:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "<html") {
+		t.Errorf("robots.txt 不应返回 HTML 页面:\n%s", body)
+	}
+}
+
+func TestSitemapCoversAllPublishedPosts(t *testing.T) {
+	app := newTestApp(t)
+
+	// 建 101 篇：超过列表接口单页上限 100，验证站点地图确实翻页取全量。
+	// 旧实现固定取 60 篇，第 61 篇之后永远不会进 sitemap。
+	const total = 101
+	for i := 0; i < total; i++ {
+		createPost(t, app, model.PostInput{
+			Title:   "批量文章 " + strconv.Itoa(i),
+			Content: "正文内容",
+			Status:  model.PostPublished,
+		})
+	}
+
+	resp := app.request(t, http.MethodGet, "/sitemap.xml", nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+
+	body := readBody(t, resp)
+	if got := strings.Count(body, "<loc>"); got < total+3 {
+		t.Errorf("站点地图应覆盖全部 %d 篇文章加 3 个固定页，实际 %d 条", total, got)
 	}
 }
 
@@ -657,4 +820,119 @@ func TestChangePassword(t *testing.T) {
 	})
 	defer resp.Body.Close()
 	expectStatus(t, resp, http.StatusOK)
+}
+
+// TestIndexHeadInjectedPerRoute 验证服务端按路由重写入口 HTML 的头部：
+// 爬虫不执行 JS，标题、描述与 canonical 必须在 HTML 里就正确。
+func TestIndexHeadInjectedPerRoute(t *testing.T) {
+	app := newTestApp(t)
+	if !app.hasAssets {
+		t.Skip("未构建前端产物，跳过依赖真实 index.html 的路由级头部验证")
+	}
+
+	post := createPost(t, app, model.PostInput{
+		Title:   "分享卡片测试",
+		Summary: "一段用于分享卡片的摘要。",
+		Content: "正文",
+		Status:  model.PostPublished,
+		Cover:   "/uploads/card.png",
+	})
+
+	cases := []struct {
+		name    string
+		path    string
+		status  int
+		want    []string
+		notWant []string
+	}{
+		{
+			name:   "首页带站点标题与描述",
+			path:   "/",
+			status: http.StatusOK,
+			want:   []string{"<title>", "og:type", "canonical", "twitter:card"},
+		},
+		{
+			name:   "文章页带文章标题与绝对封面",
+			path:   "/posts/" + post.Slug,
+			status: http.StatusOK,
+			want:   []string{"分享卡片测试", "一段用于分享卡片的摘要。", `property="og:type" content="article"`, "/uploads/card.png"},
+		},
+		{
+			name:    "不存在的文章标记为不收录",
+			path:    "/posts/not-exist",
+			status:  http.StatusNotFound,
+			want:    []string{"noindex, nofollow"},
+			notWant: []string{`content="article"`},
+		},
+		{
+			name:    "后台页面标记为不收录但仍是 200",
+			path:    "/admin/posts",
+			status:  http.StatusOK,
+			want:    []string{"noindex, nofollow", "管理后台"},
+			notWant: []string{"canonical"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := app.request(t, http.MethodGet, tc.path, nil)
+			defer resp.Body.Close()
+			expectStatus(t, resp, tc.status)
+
+			body := readBody(t, resp)
+			for _, want := range tc.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("页面头部缺少 %q", want)
+				}
+			}
+			for _, absent := range tc.notWant {
+				if strings.Contains(body, absent) {
+					t.Errorf("页面头部不应包含 %q", absent)
+				}
+			}
+			if strings.Contains(body, "meta:start") {
+				t.Error("不该把注入标记泄露给客户端")
+			}
+		})
+	}
+}
+
+// TestIndexHeadDoesNotCountViews 验证生成分享卡片不会累加阅读量。
+func TestIndexHeadDoesNotCountViews(t *testing.T) {
+	app := newTestApp(t)
+	if !app.hasAssets {
+		t.Skip("未构建前端产物，跳过依赖真实 index.html 的阅读量验证")
+	}
+
+	post := createPost(t, app, model.PostInput{
+		Title:   "阅读量测试",
+		Content: "正文",
+		Status:  model.PostPublished,
+	})
+
+	// 连续两次请求入口 HTML，只读查询不应改动统计。
+	for i := 0; i < 2; i++ {
+		resp := app.request(t, http.MethodGet, "/posts/"+post.Slug, nil)
+		resp.Body.Close()
+	}
+
+	resp := app.request(t, http.MethodGet, "/api/posts/"+post.Slug, nil)
+	defer resp.Body.Close()
+	expectStatus(t, resp, http.StatusOK)
+
+	var detail model.PostDetail
+	decode(t, resp, &detail)
+	if detail.Post.Views != 1 {
+		t.Errorf("只有一次详情接口请求，阅读量应为 1，实际 %d", detail.Post.Views)
+	}
+}
+
+// readBody 读取响应体文本，供 HTML 断言使用。
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读取响应体: %v", err)
+	}
+	return string(body)
 }

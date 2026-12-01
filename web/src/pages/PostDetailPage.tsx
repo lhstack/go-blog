@@ -28,6 +28,7 @@ import { copyText } from '../lib/clipboard'
 import { formatDate, formatDateTime } from '../lib/format'
 import { sanitizeHtml } from '../lib/markdown'
 import { useSite } from '../context/SiteContext'
+import { usePageMeta } from '../lib/usePageMeta'
 
 // PostDetailPage 展示文章正文、上下篇导航与评论。
 export function PostDetailPage() {
@@ -39,6 +40,22 @@ export function PostDetailPage() {
   const tocEntries = extractToc(html)
   const { lightboxNode } = useArticleMedia(html)
   const codeRef = useCodeHighlight(html)
+
+  // 文章加载完成后把标题与摘要写进头部；未加载或失败时由 usePageMeta 按路忕推导。
+  const loaded = detail.data?.post
+  usePageMeta(
+    loaded
+      ? {
+          title: site?.settings.title ? `${loaded.title} · ${site.settings.title}` : loaded.title,
+          description: loaded.summary,
+          image: loaded.cover || site?.settings.cover,
+          url: `${window.location.origin}/posts/${loaded.slug}`,
+          type: 'article',
+        }
+      : detail.error
+        ? { title: '文章不存在', noIndex: true }
+        : undefined,
+  )
 
   if (detail.loading && !detail.data) {
     return <Loading tip="正在加载文章" />
